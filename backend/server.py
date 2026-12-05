@@ -443,18 +443,18 @@ async def delete_profile(profile_id: str, user: dict = Depends(get_user)):
 async def call_runware_image(prompt: str, width: int, height: int,
                               reference_image_url: Optional[str] = None,
                               negative_prompt: str = "") -> Optional[dict]:
-    """Real character-consistency support via Runware's referenceImages
-    parameter — FLUX Schnell (this app's default generator) has no such
-    mechanism at all, so this is a genuine capability gap-fill, not just an
-    alternative provider. Verify RUNWARE_MODEL against your dashboard's
-    model browser — 'runware:101@1' is a placeholder default."""
+    """Generate the source artwork used by the POD review pipeline."""
     if not RUNWARE_API_KEY:
         return None
     task = {
         "taskType": "imageInference",
         "taskUUID": str(uuid.uuid4()),
         "model": RUNWARE_MODEL,
-        "positivePrompt": prompt,
+        "positivePrompt": (
+            "Create one standalone piece of print artwork. Show the complete design front-on "
+            "against a plain background, with clear edges and margins around the entire design. "
+            f"Artwork brief: {prompt}"
+        ),
         "width": width, "height": height,
         "numberResults": 1,
         "outputType": "URL",
@@ -549,11 +549,15 @@ async def _process_image_gen(batch_id: str, user_id: str, full_prompt: str,
     )
 
 
-async def _retry_single_image(batch_id: str, index: int, full_prompt: str, dims: dict, negative: str = ""):
+async def _retry_single_image(batch_id: str, index: int, full_prompt: str, dims: dict,
+                              negative: str = "", reference_image_url: Optional[str] = None):
     """Regenerates one specific failed image within an existing batch,
     without re-running or re-charging for the whole batch."""
     try:
-        runware_result = await call_runware_image(full_prompt, dims["width"], dims["height"], negative_prompt=negative)
+        runware_result = await call_runware_image(
+            full_prompt, dims["width"], dims["height"],
+            reference_image_url=reference_image_url, negative_prompt=negative,
+        )
         if not runware_result or not runware_result.get("image_url"):
             return
         async with httpx.AsyncClient(timeout=60) as client_http:
@@ -562,7 +566,7 @@ async def _retry_single_image(batch_id: str, index: int, full_prompt: str, dims:
                 return
             b64 = base64.b64encode(img_res.content).decode()
         batch = await db.image_gen_batches.find_one({"id": batch_id})
-        images = batch.get("images", [])
+        images = [image for image in batch.get("images", []) if image.get("index") != index]
         images.append({"index": index, "base64": b64, "provider": "runware"})
         # Remove the old error entry for this index
         errors = [e for e in batch.get("errors", []) if e.get("index") != index]
@@ -611,6 +615,7 @@ async def generate_images(payload: ImageGenIn, background_tasks: BackgroundTasks
     }
     dims = size_map.get(aspect_ratio, {"width": 1024, "height": 1024})
 
+    reference_image_url = profile.get("reference_image_url") if profile else None
     batch_id = str(uuid.uuid4())
     await db.image_gen_batches.insert_one({
         "id": batch_id, "user_id": user["id"],
@@ -618,12 +623,13 @@ async def generate_images(payload: ImageGenIn, background_tasks: BackgroundTasks
         "current_step": "Starting...", "current_index": 0,
         "total_requested": min(payload.quantity, 10),
         "prompt": full_prompt, "dims": dims, "negative": negative,
+        "reference_image_url": reference_image_url,
         "created_at": datetime.now(timezone.utc)})
 
     background_tasks.add_task(
         _process_image_gen, batch_id, user["id"],
         full_prompt, negative, dims, payload.quantity,
-        profile.get("reference_image_url") if profile else None
+        reference_image_url,
     )
 
     return {"batch_id": batch_id, "status": "processing",
@@ -675,7 +681,10 @@ async def retry_image(batch_id: str, index: int, payload: RetryImageIn, backgrou
             {"id": batch_id}, {"$set": {f"prompt_overrides.{index}": full_prompt}}
         )
 
-    background_tasks.add_task(_retry_single_image, batch_id, index, full_prompt, dims, negative)
+    background_tasks.add_task(
+        _retry_single_image, batch_id, index, full_prompt, dims, negative,
+        batch.get("reference_image_url"),
+    )
     await db.users.update_one({"id": user["id"]}, {"$inc": {"ai_gen_credits_used": 1}})
 
     return {"status": "retrying", "index": index, "prompt_used": full_prompt}
